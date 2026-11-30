@@ -15,10 +15,6 @@
     const focusStyle = document.createElement('style');
     focusStyle.textContent = `
         .head__action.appleTV_showadvancedmenu { display: none !important; }
-        :root:not([data-lampyris-media-settings]) .settings-folder:is(
-            [data-component="player"], [data-component="parser"], [data-component="server"],
-            [data-component="lampyris-server"], .appletv-setting
-        ) { display: none !important; }
         .card-episode.focus:has(> .lampyris-focus-ring) .full-episode::after { display: none !important; }
         .card:has(> .card__view) > .card__title {
             display: -webkit-box !important;
@@ -183,6 +179,12 @@
     function configureLampa() {
         const storage = window.Lampa && window.Lampa.Storage;
         if (!storage) return;
+        window.Lampa.Settings?.listener?.follow('open', event => {
+            if (event.name !== 'main' || document.documentElement.hasAttribute('data-lampyris-media-settings')) return;
+            // Lampa initializes focus from the menu rows. CSS-hidden rows can still take that focus.
+            event.body.find('.settings-folder:is([data-component="player"], [data-component="parser"], ' +
+                '[data-component="server"], [data-component="account"], [data-component="lampyris-server"], .appletv-setting)').remove();
+        });
         const editor = window.Lampa.Input;
         if (editor && typeof editor.edit === 'function') {
             const edit = editor.edit;
@@ -419,7 +421,7 @@
                     season: Number(season) || 0, episode: Number(episode) || 0,
                     seriesKey: series && card?.id ? JSON.stringify([profile, card.id]) : '' }, resumeID: identity || hash ? JSON.stringify([profile, identity || hash]) : '',
                     filename: infuseName(url, entry, item, titleCard, season, episode),
-                    duration: Number(timeline?.duration || source?.duration) || 0,
+                    duration: Number(progress?.duration) || Number(timeline?.duration) || Number(source?.duration) || 0,
                     resume: Number(progress?.time) || 0, resumeUpdated: Number(progress?.updated) || 0, title: episode && coverTitle ? coverTitle + ' · S' + String(season).padStart(2, '0') + 'E' + String(episode).padStart(2, '0') : String(coverTitle || item.title || item.name || ''),
                     skip: Array.isArray(timing?.skip) ? timing.skip : [],
                     credentials: window.lampyrisStreamCredentials(url) }];

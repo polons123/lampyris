@@ -1,5 +1,37 @@
 #import "../InfuseURL.h"
 
+static void CheckInfuseProgress(void) {
+    NSString *stream = @"https://example.test/infuse-progress";
+    NSString *key = @"mpv.content.infuse-progress-smoke";
+    NSURLComponents *input = [NSURLComponents componentsWithString:@"infuse://x-callback-url/play"];
+    input.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:stream],
+                         [NSURLQueryItem queryItemWithName:@"position" value:@"12"]];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary *arguments = [defaults volatileDomainForName:NSArgumentDomain];
+    NSArray *cases = @[
+        @[@42, @{}, @"42"],
+        @[@{@"time":@42, @"updated":@20}, @{@"resume":@50, @"resumeUpdated":@19}, @"42"],
+        @[@{@"time":@42, @"updated":@20}, @{@"resume":@10, @"resumeUpdated":@21}, @"10"],
+        @[@{@"time":@42, @"updated":@20}, @{@"resume":@0, @"resumeUpdated":@21}, @"0"],
+        @[@{@"time":@0, @"updated":@20}, @{@"resume":@42, @"resumeUpdated":@19}, @"0"],
+        @[@{@"time":@"bad"}, @{@"resume":@0, @"resumeUpdated":@0}, @"12"]
+    ];
+    for (NSArray *test in cases) {
+        [defaults removeVolatileDomainForName:NSArgumentDomain];
+        [defaults setVolatileDomain:@{key:test[0]} forName:NSArgumentDomain];
+        NSMutableDictionary *entry = [test[1] mutableCopy];
+        entry[@"resumeID"] = @"infuse-progress-smoke";
+        NSURL *url = PrepareInfuse(input.URL, @"test", @{stream:entry}, nil, nil);
+        NSCAssert([QueryValue(url, @"position") isEqual:test[2]], @"Unexpected Infuse resume position");
+    }
+    [defaults removeVolatileDomainForName:NSArgumentDomain];
+    [defaults setVolatileDomain:@{ResumeKey([NSURL URLWithString:stream]):@35} forName:NSArgumentDomain];
+    NSURL *fallback = PrepareInfuse(input.URL, @"test", @{stream:@{@"resumeID":@"infuse-progress-smoke"}}, nil, nil);
+    NSCAssert([QueryValue(fallback, @"position") isEqual:@"35"], @"Use the older URL key before migration");
+    [defaults removeVolatileDomainForName:NSArgumentDomain];
+    [defaults setVolatileDomain:arguments forName:NSArgumentDomain];
+}
+
 int main(void) {
     @autoreleasepool {
         NSCAssert(HTTPURL(@"http://192.0.2.10:9118/lampa") != nil, @"Local HTTP URL");
@@ -33,6 +65,7 @@ int main(void) {
         NSCAssert([infuse.absoluteString containsString:@"url=https%3A%2F%2Fexample.com%2F"], @"Encode the entire nested URL");
         NSCAssert(![infuse.absoluteString containsString:@"+"], @"Plus escaping");
         NSCAssert([QueryValue(infuse, @"x-success") isEqualToString:@"lampyristv://infuseDidFinish/test"], @"Success callback");
-        puts("URL and Infuse callback smoke test passed");
+        CheckInfuseProgress();
+        puts("URL, Infuse callback and resume smoke tests passed");
     }
 }

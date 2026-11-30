@@ -49,6 +49,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
 @property (nonatomic, copy) NSString *muteBeforeSeek;
 @property (nonatomic) double reverseOrigin, reverseStart, lastReverseSeek;
 @property (nonatomic, copy) NSString *resumeKey, *activeSegmentKind;
+@property (nonatomic, copy) void (^pendingCompletion)(NSString *nextResumeKey);
 @property (nonatomic, strong) UIView *panel, *rail, *buffer, *progress, *sheet;
 @property (nonatomic, strong) CAGradientLayer *shade;
 @property (nonatomic, strong) UIView *playhead;
@@ -62,6 +63,8 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
 @property (nonatomic) double duration, position, introEnd, pendingSeek, sleepDeadline, lastSave, lastInteraction;
 @property (nonatomic) BOOL loaded, waitingForResume, ownsIdleTimer, reportedSave;
 @property (nonatomic) double resumeTime, panStart, resumeDeadline;
+@property (nonatomic) double lastSavedPosition;
+@property (nonatomic) BOOL seekToStart;
 @property (nonatomic, copy) NSString *page;
 @property (nonatomic, strong) UIView *cover;
 @property (nonatomic, strong) UIImageView *coverImage;
@@ -231,6 +234,10 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         if (event->event_id == MPV_EVENT_VIDEO_RECONFIG || event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
             [self matchDisplay];
             if (event->event_id == MPV_EVENT_PLAYBACK_RESTART && self.loaded) {
+                if (self.pendingCompletion) {
+                    self.pendingCompletion(self.resumeKey);
+                    self.pendingCompletion = nil;
+                }
                 self.cover.hidden = YES;
                 [self.artTask cancel];
                 self.status.text = nil;
@@ -248,8 +255,9 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
                 return;
             }
             else if (end->reason == MPV_END_FILE_REASON_EOF) {
-                [self completeCurrentItem];
-                if ([self.media[@"series"] boolValue] && self.itemIndex + 1 < self.items.count) {
+                BOOL advance = [self.media[@"series"] boolValue] && self.itemIndex + 1 < self.items.count;
+                [self completeCurrentItemBeforeAdvance:advance];
+                if (advance) {
                     if (self.sheet) [self closeSheet];
                     [self nextItem];
                 } else {
@@ -336,7 +344,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     double dest = MAX(0,time);
     NSString *seconds = @(dest).stringValue;
     const char *args[] = {"seek", seconds.UTF8String, "absolute+exact", NULL};
-    mpv_command_async(_player, 0, args);
+    if (mpv_command_async(_player, 0, args) >= 0) self.seekToStart = dest == 0;
 }
 
 - (void)showCover {
@@ -366,22 +374,20 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     NSDictionary *item = self.items[self.itemIndex];
     NSURL *url = item[@"url"];
     NSString *legacy = ResumeKey(url);
-    NSString *identifier = item[@"resumeID"];
-    self.resumeKey = identifier.length ? [@"mpv.content." stringByAppendingString:identifier] : legacy;
+    self.resumeKey = PlaybackProgressKey(legacy, item[@"resumeID"]);
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    id saved = [defaults objectForKey:self.resumeKey];
+    NSDictionary *saved = ReadPlaybackProgress(defaults, self.resumeKey);
     if (!saved && ![self.resumeKey isEqual:legacy]) {
-        saved = [defaults objectForKey:legacy];
+        saved = ReadPlaybackProgress(defaults, legacy);
         if (saved) {
             [defaults setObject:saved forKey:self.resumeKey];
             [defaults removeObjectForKey:legacy];
         }
     }
-    NSNumber *localTime = [saved isKindOfClass:NSDictionary.class] ? saved[@"time"] : saved;
-    double localUpdated = [saved isKindOfClass:NSDictionary.class] ? [saved[@"updated"] doubleValue] : 0;
     self.reportedSave = NO;
-    self.resumeTime = !localTime || [item[@"resumeUpdated"] doubleValue] > localUpdated
-        ? [item[@"resume"] doubleValue] : localTime.doubleValue;
+    self.resumeTime = PreferredPlaybackPosition(saved, item).doubleValue;
+    self.lastSavedPosition = self.resumeTime;
+    self.seekToStart = NO;
     self.waitingForResume = NO;
     self.lastSave = NSProcessInfo.processInfo.systemUptime;
     self.loaded = NO;
@@ -394,6 +400,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     [self.view setNeedsLayout];
     self.introButton.hidden = YES;
     self.introEnd = 0;
+    self.activeSegmentKind = nil;
     NSString *key = self.media[@"torBoxKey"];
     if (key.length && (self.generation > 1 || ![item[@"selected"] boolValue])) {
         self.resolving = YES;
@@ -418,9 +425,16 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
 
 - (void)savePosition {
     if (!self.loaded || self.duration <= 0 || self.resumeTime > 0 || self.waitingForResume) return;
-    double pos = [self number:"time-pos"];
-    if (pos <= 0) return;
-    [NSUserDefaults.standardUserDefaults setObject:@{@"time":@(pos), @"updated":@(NSDate.date.timeIntervalSince1970 * 1000)} forKey:self.resumeKey];
+    double pos;
+    if (!_player || mpv_get_property(_player, "time-pos", MPV_FORMAT_DOUBLE, &pos) < 0 || !isfinite(pos) || pos < 0) return;
+    BOOL reachedStart = self.seekToStart && pos < 1;
+    if (reachedStart) {
+        pos = 0;
+        self.seekToStart = NO;
+    }
+    if (pos == 0 ? (!reachedStart || self.lastSavedPosition == 0) : fabs(pos - self.lastSavedPosition) < 0.05) return;
+    WritePlaybackProgress(NSUserDefaults.standardUserDefaults, self.resumeKey, pos);
+    self.lastSavedPosition = pos;
     if (!self.reportedSave) {
         NSLog(@"Lampyris mpv stored first playback position");
         self.reportedSave = YES;
@@ -570,7 +584,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         self.lastReverseSeek = now;
         if (target == 0) [self endScan];
     }
-    if (now-self.lastSave >= 5) {
+    if (now-self.lastSave >= 5 || (self.seekToStart && self.position < 1)) {
         [self savePosition];
         self.lastSave = now;
     }
@@ -669,7 +683,8 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
 - (void)skipIntro {
     if (self.introEnd <= 0) return;
     if ([self canAdvanceAtCredits]) {
-        [self completeCurrentItem];
+        [self savePosition];
+        [self completeCurrentItemBeforeAdvance:YES];
         [self nextItem];
     } else [self seek:self.introEnd];
 }
@@ -706,11 +721,19 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     [self focus:self.options.arrangedSubviews[self.itemIndex+1]];
 }
 
-- (void)completeCurrentItem {
-    if (self.duration > 0 && self.progressHandler && self.items[self.itemIndex][@"token"])
-        self.progressHandler(self.items[self.itemIndex][@"token"], self.duration, self.duration);
+- (void)completeCurrentItemBeforeAdvance:(BOOL)advance {
+    NSString *key = self.resumeKey;
+    NSString *token = self.items[self.itemIndex][@"token"];
+    double duration = self.duration;
+    void (^report)(NSString *, double, double) = self.progressHandler;
+    void (^complete)(NSString *) = ^(NSString *nextKey) {
+        if ([key isEqual:nextKey]) return;
+        if (duration > 0 && token && report) report(token, duration, duration);
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
+    };
     self.loaded = NO;
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:self.resumeKey];
+    if (advance) self.pendingCompletion = complete;
+    else complete(nil);
 }
 
 - (void)switchToItem:(NSUInteger)index {

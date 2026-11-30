@@ -54,11 +54,12 @@ console.log('Full playlist and selected episode smoke test passed');
 // A torrent may already have an older hash-specific marker for the same movie.
 const movie = {id: 777, title: 'Movie'};
 const torrentMarker = {hash: 71, time: 600, updated: 1000};
-let linkedMarker = {time: 2400, updated: 2000};
+let linkedMarker = {time: 2400, updated: 2000, duration: 3000};
 L.Timeline.view = hash => hash === 0 ? linkedMarker : torrentMarker;
 L.Player.listener.external({url: direct, card: movie, timeline: torrentMarker});
 const resumeMovie = () => window.lampyrisPlaybackItems(direct)[0];
 assert.equal(resumeMovie().resume, 2400);
+assert.equal(resumeMovie().duration, 3000);
 linkedMarker = {time: 300, updated: 3000};
 assert.equal(resumeMovie().resume, 300);
 assert.equal(resumeMovie().resumeUpdated, 3000);

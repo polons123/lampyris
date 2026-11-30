@@ -64,10 +64,16 @@ static NSURL *PrepareInfuse(NSURL *url, NSString *session, NSDictionary *metadat
             if (addresses && ![addresses containsObject:value]) [addresses addObject:value];
             NSDictionary *entry = metadata[value];
             NSString *key = ResumeKey(stream);
-            NSString *content = [entry[@"resumeID"] length] ? [@"mpv.content." stringByAppendingString:entry[@"resumeID"]] : key;
+            NSString *content = PlaybackProgressKey(key, entry[@"resumeID"]);
             receipts[key] = content;
-            NSNumber *pos = play ? [NSUserDefaults.standardUserDefaults objectForKey:content] : nil;
-            savedPosition = pos.doubleValue > 0 ? @((long long)pos.doubleValue).stringValue : nil;
+            savedPosition = nil;
+            if (play) {
+                NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+                NSDictionary *local = ReadPlaybackProgress(defaults, content);
+                if (!local && ![content isEqual:key]) local = ReadPlaybackProgress(defaults, key);
+                NSNumber *position = PreferredPlaybackPosition(local, entry);
+                if (position) savedPosition = [NSString stringWithFormat:@"%.0f", floor(position.doubleValue)];
+            }
             value = AuthenticatedStream(stream, entry[@"credentials"]).absoluteString;
             NSString *filename = entry[@"filename"];
             suppliedFilename = [filename isKindOfClass:NSString.class] && filename.length > 0;

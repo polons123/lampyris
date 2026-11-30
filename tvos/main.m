@@ -479,7 +479,7 @@ static NSString *Tr(NSString *ru, NSString *en) {
     NSScanner *scanner = value.length ? [NSScanner scannerWithString:value] : nil;
     double time;
     if (key && [scanner scanDouble:&time] && scanner.isAtEnd && isfinite(time) && time >= 0) {
-        [defaults setDouble:time forKey:key];
+        WritePlaybackProgress(defaults, key, time);
         NSDictionary *item = self.infuseItems[digest];
         if (item[@"token"] && [item[@"duration"] doubleValue] > 0 && [Origin(self.server) isEqual:Origin(self.web.URL)]) {
             NSData *payload = [NSJSONSerialization dataWithJSONObject:@[item[@"token"], @(time), item[@"duration"]] options:0 error:nil];
