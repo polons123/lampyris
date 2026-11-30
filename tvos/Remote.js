@@ -15,6 +15,10 @@
     const focusStyle = document.createElement('style');
     focusStyle.textContent = `
         .head__action.appleTV_showadvancedmenu { display: none !important; }
+        :root:not([data-lampyris-media-settings]) .settings-folder:is(
+            [data-component="player"], [data-component="parser"], [data-component="server"],
+            [data-component="lampyris-server"], .appletv-setting
+        ) { display: none !important; }
         .card-episode.focus:has(> .lampyris-focus-ring) .full-episode::after { display: none !important; }
         .card:has(> .card__view) > .card__title {
             display: -webkit-box !important;
@@ -52,7 +56,7 @@
             if (!name) continue;
             folder.dataset.component = 'lampyris-server';
             folder.setAttribute('data-static', 'true');
-            name.textContent = 'Адрес сервера Lampac';
+            name.textContent = 'Адрес';
             const icon = folder.querySelector('.settings-folder__icon');
             if (icon) icon.textContent = '⌁';
             if ($) $(folder).off('hover:enter').on('hover:enter', () => window.prompt('lampyris:server'));
