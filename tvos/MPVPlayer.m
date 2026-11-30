@@ -46,6 +46,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
 @property (nonatomic, copy) NSArray<NSDictionary *> *items;
 @property (nonatomic) NSUInteger itemIndex;
 @property (nonatomic) NSInteger scanRate;
+@property (nonatomic, copy) NSString *muteBeforeSeek;
 @property (nonatomic) double reverseOrigin, reverseStart, lastReverseSeek;
 @property (nonatomic, copy) NSString *resumeKey, *activeSegmentKind;
 @property (nonatomic, strong) UIView *panel, *rail, *buffer, *progress, *sheet;
@@ -101,9 +102,6 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
-    self.surface = [CAMetalLayer layer];
-    self.surface.frame = self.view.bounds;
-    [self.view.layer addSublayer:self.surface];
     self.cover = [[UIView alloc] initWithFrame:self.view.bounds];
     self.cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.cover.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1];
@@ -127,7 +125,13 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     [self.view addSubview:self.status];
     [self makePanel];
     [self showCover];
-    for (NSNumber *key in @[@(UIPressTypeSelect), @(UIPressTypePlayPause), @(UIPressTypeLeftArrow),
+    UILongPressGestureRecognizer *select = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(centerPressed:)];
+    select.minimumPressDuration = 0;
+    select.allowedPressTypes = @[@(UIPressTypeSelect)];
+    select.allowedTouchTypes = @[];
+    select.delegate = self;
+    [self.view addGestureRecognizer:select];
+    for (NSNumber *key in @[@(UIPressTypePlayPause), @(UIPressTypeLeftArrow),
                               @(UIPressTypeRightArrow), @(UIPressTypeUpArrow), @(UIPressTypeDownArrow), @(UIPressTypeMenu)]) {
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(remote:)];
         tap.delegate = self;
@@ -158,7 +162,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     for (UIView *v in self.actions.arrangedSubviews) if (!v.hidden) count++;
     CGFloat controlsWidth = count*64 + (count-1)*12;
     self.actions.frame = CGRectMake(left+width-controlsWidth, 76, controlsWidth, 54);
-    self.heading.frame = CGRectMake(left, 70, width-controlsWidth-40, 68);
+    self.heading.frame = CGRectMake(left, CGRectGetMinY(safe) - CGRectGetMinY(self.panel.frame), width, 68);
     self.timeline.frame = CGRectMake(left, 137, width, 42);
     self.rail.frame = CGRectMake(left+8, 155, width-16, 6);
     self.elapsed.frame = CGRectMake(left, 172, 350, 32);
@@ -180,6 +184,10 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
 
 - (void)startPlayback {
     if (_player) return;
+    self.surface = [CAMetalLayer layer];
+    self.surface.frame = self.view.bounds;
+    self.surface.contentsScale = self.view.window.screen.scale ?: 1;
+    [self.view.layer insertSublayer:self.surface atIndex:0];
     _player = mpv_create();
     int64_t layer = (intptr_t)(__bridge void *)self.surface;
     if (!_player || mpv_set_option(_player, "wid", MPV_FORMAT_INT64, &layer) < 0 ||
@@ -197,6 +205,8 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         [self playbackFailed];
         return;
     }
+    NSDictionary *preferences = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"mpv.playbackPreferences"];
+    for (NSString *property in preferences) [self set:property value:preferences[property]];
     [self loadItem];
     if (!_player) return;
     __weak MPVPlayer *weakSelf = self;
@@ -313,6 +323,14 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     if (_player) mpv_set_property_string(_player, key.UTF8String, value.UTF8String);
 }
 
+- (void)setPreference:(NSString *)key value:(NSString *)value {
+    if (!_player || mpv_set_property_string(_player, key.UTF8String, value.UTF8String) < 0) return;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *preferences = [[defaults dictionaryForKey:@"mpv.playbackPreferences"] mutableCopy] ?: [NSMutableDictionary new];
+    preferences[key] = value;
+    [defaults setObject:preferences forKey:@"mpv.playbackPreferences"];
+}
+
 - (void)seek:(double)time {
     if (!_player || !self.loaded) return;
     double dest = MAX(0,time);
@@ -379,12 +397,9 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     NSString *key = self.media[@"torBoxKey"];
     if (key.length && (self.generation > 1 || ![item[@"selected"] boolValue])) {
         self.resolving = YES;
-        const char *stop[] = {"stop", NULL};
-        mpv_command(_player, stop);
         NSUInteger generation = self.generation;
         self.webRequest(NO, key, ^(NSString *value) {
             if (generation != self.generation || !self->_player) return;
-            [self processEvents];
             self.resolving = NO;
             NSURL *fresh = value.length ? [NSURL URLWithString:value] : nil;
             if (fresh.host && [@[@"https", @"http"] containsObject:fresh.scheme.lowercaseString]) [self loadURL:fresh];
@@ -423,13 +438,15 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     [self.panel.layer addSublayer:self.shade];
     [self.view addSubview:self.panel];
     self.heading = Label(42);
+    self.heading.shadowColor = UIColor.blackColor;
+    self.heading.shadowOffset = CGSizeMake(0, 2);
     self.heading.font = [UIFont systemFontOfSize:42 weight:UIFontWeightBold];
     self.elapsed = Label(26);
     self.remaining = Label(26);
     self.elapsed.font = self.remaining.font = [UIFont monospacedDigitSystemFontOfSize:24 weight:UIFontWeightMedium];
     self.remaining.textAlignment = NSTextAlignmentRight;
     self.timeline = [UIButton buttonWithType:UIButtonTypeCustom];
-    [self.timeline addTarget:self action:@selector(confirmSeek) forControlEvents:UIControlEventPrimaryActionTriggered];
+    [self.timeline addTarget:self action:@selector(centerAction) forControlEvents:UIControlEventPrimaryActionTriggered];
     self.timeline.accessibilityLabel = @"Шкала просмотра";
     self.rail = [UIView new];
     self.rail.userInteractionEnabled = NO;
@@ -455,8 +472,8 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     self.playlistButton = TransportButton(@"Серии / плейлист",@"list.bullet",self,@selector(playlist));
     self.playlistButton.hidden = self.items.count < 2;
     self.nextButton = TransportButton(@"Следующая серия",@"forward.end.fill",self,@selector(nextItem));
-    for (UIButton *b in @[TransportButton(@"Назад на 10 секунд",@"gobackward.10",self,@selector(backTen)),
-            self.pauseButton, TransportButton(@"Вперёд на 10 секунд",@"goforward.10",self,@selector(forwardTen)),
+    for (UIButton *b in @[TransportButton(@"Назад на заданный шаг",@"gobackward",self,@selector(stepBack)),
+            self.pauseButton, TransportButton(@"Вперёд на заданный шаг",@"goforward",self,@selector(stepForward)),
             TransportButton(@"Звук",@"speaker.wave.2.fill",self,@selector(audio)),
             TransportButton(@"Субтитры",@"captions.bubble",self,@selector(subs)),
             TransportButton(@"Картинка",@"slider.horizontal.3",self,@selector(picture)),
@@ -468,6 +485,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         [self.actions addArrangedSubview:b];
     for (UIView *v in @[self.heading,self.elapsed,self.remaining,self.timeline,self.rail,self.playhead,self.actions]) [self.panel addSubview:v];
     self.introButton = Button(@"Пропустить",self,@selector(skipIntro));
+    self.introButton.userInteractionEnabled = NO;
     self.introButton.hidden = YES;
     [self.view addSubview:self.introButton];
     self.preferred = self.pauseButton;
@@ -576,13 +594,12 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         if ([self canAdvanceAtCredits]) label = @"Следующая серия";
         if (![self.introButton.currentTitle isEqual:label]) [self.introButton setTitle:label forState:UIControlStateNormal];
     }
-    BOOL wasHidden = self.introButton.hidden;
     self.introButton.hidden = self.introEnd<=0 || self.sheet;
-    if (wasHidden && !self.introButton.hidden && self.panel.hidden) [self focus:self.introButton];
+    if (self.introButton.hidden) self.introButton.userInteractionEnabled = NO;
     if (!self.sheet && !self.panel.hidden && self.pendingSeek<0 && !self.scanRate && now-self.lastInteraction>8 &&
         [[self string:@"pause"] isEqual:@"no"]) {
         self.panel.hidden = YES;
-        [self focus:self.introButton.hidden ? nil : self.introButton];
+        [self focus:nil];
     }
     if (self.panel.hidden && !self.sheet) return;
     double pos = self.pendingSeek>=0 ? self.pendingSeek : self.position;
@@ -616,8 +633,20 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         self.liveStats.length ? [@"\n" stringByAppendingString:self.liveStats] : @""];
 }
 
-- (void)backTen { [self seek:self.position-10]; }
-- (void)forwardTen { [self seek:self.position+10]; }
+- (NSInteger)seekStep {
+    NSInteger step = [self.media[@"seekStep"] integerValue];
+    return step > 0 && step <= 60 ? step : 10;
+}
+- (void)stepBack { [self seek:MAX(0, [self number:"time-pos"] - self.seekStep)]; }
+- (void)stepForward { [self seek:MIN(self.duration, [self number:"time-pos"] + self.seekStep)]; }
+
+- (void)centerAction {
+    if (self.scanRate || self.pendingSeek >= 0) [self confirmSeek];
+    else [self togglePause];
+}
+- (void)centerPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) [self centerAction];
+}
 - (void)skipMenu {
     if (self.introEnd > 0) { [self skipIntro]; return; }
     [self beginSheet:@"Пропуск и переход"];
@@ -645,7 +674,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     } else [self seek:self.introEnd];
 }
 - (void)togglePause {
-    if (self.scanRate) { [self endScan]; return; }
+    if (self.scanRate || self.pendingSeek >= 0) { [self confirmSeek]; return; }
     if (_player) [self set:@"pause" value:[[self string:@"pause"] isEqual:@"yes"] ? @"no" : @"yes"];
 }
 - (void)confirmSeek {
@@ -670,7 +699,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         [self option:label action:^(MPVPlayer *p){
             [p closeSheet];
             if (i == p.itemIndex) return;
-            [p savePosition]; p.itemIndex = i; [p loadItem];
+            [p switchToItem:i];
         }];
     }
     [self finishSheet];
@@ -684,11 +713,23 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     [NSUserDefaults.standardUserDefaults removeObjectForKey:self.resumeKey];
 }
 
+- (void)switchToItem:(NSUInteger)index {
+    [self savePosition];
+    [self endScan];
+    BOOL recreate = [self.media[@"torBoxKey"] length] || [self.items[index][@"media"][@"torBoxKey"] length];
+    self.itemIndex = index;
+    if (recreate) {
+        // A new Metal layer and decoder share the lifetime of this TorBox stream.
+        [self stopPlayback];
+        [self startPlayback];
+    } else {
+        [self loadItem];
+    }
+}
+
 - (void)nextItem {
     if (self.itemIndex+1 >= self.items.count) return;
-    [self savePosition];
-    self.itemIndex++;
-    [self loadItem];
+    [self switchToItem:self.itemIndex+1];
     [self focus:self.pauseButton];
 }
 
@@ -703,11 +744,15 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     self.lastInteraction = NSProcessInfo.processInfo.systemUptime;
     if (gesture.state == UIGestureRecognizerStateBegan) {
         [self endScan];
+        [self muteForSeek];
         self.panStart = self.pendingSeek >= 0 ? self.pendingSeek : self.position;
         self.panel.hidden = NO;
         [self focus:self.timeline];
     }
-    if (gesture.state == UIGestureRecognizerStateCancelled) self.pendingSeek = -1;
+    if (gesture.state == UIGestureRecognizerStateCancelled) {
+        self.pendingSeek = -1;
+        [self endScan];
+    }
     else {
         CGFloat dx = [gesture translationInView:self.view].x;
         self.pendingSeek = MIN(self.duration, MAX(0, self.panStart + self.duration * dx / MAX(1,self.timeline.bounds.size.width)));
@@ -715,20 +760,36 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     [self refresh];
 }
 
+- (void)muteForSeek {
+    if (!self.muteBeforeSeek) {
+        self.muteBeforeSeek = [self string:@"mute"];
+        [self set:@"mute" value:@"yes"];
+    }
+}
+
 - (void)endScan {
-    if (!self.scanRate) return;
+    if (self.scanRate) {
+        [self set:@"speed" value:@"1"];
+        [self set:@"pause" value:@"no"];
+    }
+    if (self.muteBeforeSeek) {
+        [self set:@"mute" value:self.muteBeforeSeek];
+        self.muteBeforeSeek = nil;
+    }
     self.scanRate = 0;
-    [self set:@"speed" value:@"1"];
-    [self set:@"pause" value:@"no"];
     self.lastInteraction = NSProcessInfo.processInfo.systemUptime;
 }
 
 - (void)scanOnTimeline:(UIPressType)key {
     NSInteger direction = key == UIPressTypeLeftArrow ? -1 : 1;
-    NSInteger rate = self.scanRate * direction > 0 ? MIN(8, labs(self.scanRate) * 2) : 2;
+    NSInteger rate = self.scanRate * direction > 0 ? MIN(32, labs(self.scanRate) * 2) : 2;
     if (self.scanRate == direction * rate) return;
     double position = self.pendingSeek >= 0 ? self.pendingSeek : [self number:"time-pos"];
-    [self confirmSeek];
+    if (self.pendingSeek >= 0) {
+        [self seek:position];
+        self.pendingSeek = -1;
+    }
+    [self muteForSeek];
     self.scanRate = direction * rate;
     self.resumeTime = 0;
     self.waitingForResume = NO;
@@ -748,7 +809,9 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     self.lastInteraction = NSProcessInfo.processInfo.systemUptime;
     if (press.type == UIPressTypeMenu || press.type == UIPressTypePlayPause) return YES;
     if (self.sheet) return NO;
-    if (self.panel.hidden) return !(press.type==UIPressTypeSelect && self.introButton.focused);
+    if (press.type == UIPressTypeSelect)
+        return self.scanRate || self.timeline.focused || (self.panel.hidden && !self.introButton.focused);
+    if (self.panel.hidden) return YES;
     return self.timeline.focused && (press.type==UIPressTypeLeftArrow || press.type==UIPressTypeRightArrow);
 }
 
@@ -757,19 +820,25 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     if (key == UIPressTypeMenu) {
         if (self.sheet) {
             [self closeSheet];
+        } else if (!self.introButton.hidden && !self.introButton.focused) {
+            self.introButton.userInteractionEnabled = YES;
+            [self focus:self.introButton];
         } else if (!self.panel.hidden) {
+            self.introButton.userInteractionEnabled = NO;
             [self endScan];
             self.pendingSeek = -1;
             self.panel.hidden = YES;
-            [self focus:self.introButton.hidden ? nil : self.introButton];
+            [self focus:nil];
         } else [self dismissViewControllerAnimated:YES completion:nil];
     } else if (key == UIPressTypePlayPause) [self togglePause];
     else if (self.panel.hidden && _player) {
-        self.panel.hidden = NO;
         if ((key == UIPressTypeLeftArrow || key == UIPressTypeRightArrow) && self.duration > 0 && [self seekable]) {
-            [self focus:self.timeline];
-            [self scanOnTimeline:key];
-        } else [self focus:self.pauseButton];
+            if (key == UIPressTypeLeftArrow) [self stepBack];
+            else [self stepForward];
+        } else {
+            self.panel.hidden = NO;
+            [self focus:self.pauseButton];
+        }
     } else if (self.timeline.focused && self.duration > 0 && [self seekable]) {
         [self scanOnTimeline:key];
     }
@@ -964,17 +1033,17 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         int current = (int)[self number:key.UTF8String];
         for (NSNumber *delta in @[@(-5),@5]) {
             [self option:[NSString stringWithFormat:@"%@ %d  (%+d)",labels[key],current,delta.intValue] action:^(MPVPlayer *p){
-                [p set:key value:@(MAX(-100,MIN(100,current+delta.intValue))).stringValue]; [p picture];
+                [p setPreference:key value:@(MAX(-100,MIN(100,current+delta.intValue))).stringValue]; [p picture];
             }];
         }
     }
     NSString *transfer = [self string:@"video-params/gamma"];
     if ([@[@"bt.1886",@"srgb",@"gamma2.2",@"bt.709",@"gamma2.4"] containsObject:transfer]) {
         [self option:@"Ночной SDR" action:^(MPVPlayer *p){
-            [p set:@"brightness" value:@"-8"]; [p set:@"gamma" value:@"5"]; [p set:@"contrast" value:@"0"]; [p set:@"saturation" value:@"0"]; [p picture];
+            [p setPreference:@"brightness" value:@"-8"]; [p setPreference:@"gamma" value:@"5"]; [p setPreference:@"contrast" value:@"0"]; [p setPreference:@"saturation" value:@"0"]; [p picture];
         }];
     }
-    [self option:@"Обычный · сбросить" action:^(MPVPlayer *p){ for (NSString *key in labels) [p set:key value:@"0"]; [p picture]; }];
+    [self option:@"Обычный · сбросить" action:^(MPVPlayer *p){ for (NSString *key in labels) [p setPreference:key value:@"0"]; [p picture]; }];
     [self finishSheet];
 }
 
@@ -1040,7 +1109,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         NSDictionary *descriptor = [self descriptor:base];
         NSString *name = parts.count ? [parts componentsJoinedByString:@" · "] : [@"Дорожка " stringByAppendingString:track];
         [self option:[track isEqual:selected] ? [@"✓ " stringByAppendingString:name] : name action:^(MPVPlayer *p){
-            [p remember:prop descriptor:descriptor]; [p set:prop value:track]; [p closeSheet];
+            [p remember:prop descriptor:descriptor]; [p setPreference:prop value:track]; [p closeSheet];
         }];
     }
     if (subs) {
@@ -1064,12 +1133,12 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     if (subs) {
         double scale = [self number:"sub-scale"];
         [self option:[NSString stringWithFormat:@"Размер   %.0f %%",scale*100] action:^(MPVPlayer *p){
-            [p set:@"sub-scale" value:@(scale>=1.95 ? 0.75 : scale+0.25).stringValue]; [p subs];
+            [p setPreference:@"sub-scale" value:@(scale>=1.95 ? 0.75 : scale+0.25).stringValue]; [p subs];
         }];
         BOOL box = [[self string:@"sub-border-style"] isEqual:@"opaque-box"];
         [self option:box ? @"Оформление   Подложка" : @"Оформление   Контур" action:^(MPVPlayer *p){
-            [p set:@"sub-border-style" value:box ? @"outline-and-shadow" : @"opaque-box"];
-            [p set:@"sub-back-color" value:@"#B0000000"]; [p subs];
+            [p setPreference:@"sub-border-style" value:box ? @"outline-and-shadow" : @"opaque-box"];
+            [p setPreference:@"sub-back-color" value:@"#B0000000"]; [p subs];
         }];
         self.preview = Label(34*MAX(0.75,scale));
         self.preview.textAlignment = NSTextAlignmentCenter;
@@ -1107,7 +1176,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     for (NSUInteger i=0;i<values.count;i++) {
         NSString *v=values[i], *label=labels[i];
         [self option:fabs(current-v.doubleValue)<0.001 ? [@"✓ " stringByAppendingString:label] : label action:^(MPVPlayer *p){
-            [p set:prop value:v]; [p closeSheet];
+            [p setPreference:prop value:v]; [p closeSheet];
         }];
     }
     [self finishSheet];
@@ -1149,6 +1218,8 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
         mpv_terminate_destroy(_player);
         _player = NULL;
     }
+    [self.surface removeFromSuperlayer];
+    self.surface = nil;
     for (NSURL *file in self.subtitleFiles) [NSFileManager.defaultManager removeItemAtURL:file error:nil];
     [self.subtitleFiles removeAllObjects];
 }

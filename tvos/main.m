@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+@import Security;
 #import "MPVPlayer.h"
 
 static NSString *const ServerKey = @"LampyrisServerURL";
@@ -44,12 +45,24 @@ static NSString *Tr(NSString *ru, NSString *en) {
 }
 
 #import "InfuseURL.h"
+#import "LampaPreferences.h"
+
+// Keep the physical clickpad focused in UIKit while Lampa manages its own DOM focus.
+@interface TVRemoteSurface : UIView
+@end
+@implementation TVRemoteSurface
+- (BOOL)canBecomeFocused { return YES; }
+@end
 
 @interface TVController : UIViewController
 @property (nonatomic, strong) UIView<LampyrisWebView> *web;
 @property (nonatomic, strong) NSURL *server;
+@property (nonatomic, strong) TVRemoteSurface *remoteSurface;
 @property (nonatomic, copy) NSString *remoteScript;
 @property (nonatomic) BOOL choosingPlayer;
+@property (nonatomic) NSTimeInterval lastWebRecovery;
+@property (nonatomic, strong) TVPreferences *preferences;
+@property (nonatomic, strong) id<TVContentController> contentController;
 @property (nonatomic, copy) NSDictionary *infuseItems;
 - (BOOL)handleCallback:(NSURL *)url;
 @end
@@ -67,9 +80,17 @@ static NSString *Tr(NSString *ru, NSString *en) {
     Class webClass = NSClassFromString(@"WKWebView");
     Class configClass = NSClassFromString(@"WKWebViewConfiguration");
 
+    self.preferences = [TVPreferences new];
+    self.preferences.presenter = self;
     if (webClass && configClass) {
+        NSObject *configuration = [configClass new];
+        id<TVContentController> content = [configuration valueForKey:@"userContentController"];
+        Class<LampyrisContentWorld> world = NSClassFromString(@"WKContentWorld");
+        [content addScriptMessageHandlerWithReply:self.preferences contentWorld:[world pageWorld] name:@"lampyrisSearch"];
+        [content addScriptMessageHandler:self.preferences name:@"lampyrisPreferences"];
+        self.contentController = content;
         UIView<LampyrisWebView> *web = [webClass alloc];
-        self.web = [web initWithFrame:self.view.bounds configuration:[configClass new]];
+        self.web = [web initWithFrame:self.view.bounds configuration:configuration];
         self.web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         self.web.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         self.web.navigationDelegate = self;
@@ -80,11 +101,22 @@ static NSString *Tr(NSString *ru, NSString *en) {
     [self installRemoteButtons];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *saved = [defaults persistentDomainForName:NSBundle.mainBundle.bundleIdentifier][ServerKey] ?: [defaults stringForKey:ServerKey];
-    self.server = HTTPURL(saved) ?: [NSURL URLWithString:@"https://yumata.github.io/lampa/"];
+    if (HTTPURL(saved)) TVSaveValue(ServerKey, saved);
+    self.server = HTTPURL(saved) ?: HTTPURL(TVReadValue(ServerKey)) ?: [NSURL URLWithString:@"https://yumata.github.io/lampa/"];
     [self loadServer];
 }
 
 - (void)installRemoteButtons {
+    self.remoteSurface = [[TVRemoteSurface alloc] initWithFrame:self.view.bounds];
+    self.remoteSurface.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.remoteSurface];
+    for (NSNumber *direction in @[@(UISwipeGestureRecognizerDirectionLeft), @(UISwipeGestureRecognizerDirectionRight),
+                                  @(UISwipeGestureRecognizerDirectionUp), @(UISwipeGestureRecognizerDirectionDown)]) {
+        UISwipeGestureRecognizer *swipe = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(remoteSwiped:)];
+        swipe.direction = direction.unsignedIntegerValue;
+        swipe.allowedTouchTypes = @[@(UITouchTypeIndirect)];
+        [self.remoteSurface addGestureRecognizer:swipe];
+    }
     NSArray<NSNumber *> *pressTypes = @[
         @(UIPressTypeUpArrow), @(UIPressTypeDownArrow), @(UIPressTypeLeftArrow),
         @(UIPressTypeRightArrow), @(UIPressTypeSelect), @(UIPressTypeMenu), @(UIPressTypePlayPause)
@@ -93,7 +125,21 @@ static NSString *Tr(NSString *ru, NSString *en) {
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(remoteTapped:)];
         tap.allowedPressTypes = @[pressType];
         tap.allowedTouchTypes = @[];
-        [self.view addGestureRecognizer:tap];
+        [self.remoteSurface addGestureRecognizer:tap];
+    }
+}
+
+- (NSArray<id<UIFocusEnvironment>> *)preferredFocusEnvironments {
+    return self.remoteSurface ? @[self.remoteSurface] : super.preferredFocusEnvironments;
+}
+
+- (void)remoteSwiped:(UISwipeGestureRecognizer *)swipe {
+    switch (swipe.direction) {
+        case UISwipeGestureRecognizerDirectionLeft: [self remotePressed:UIPressTypeLeftArrow]; break;
+        case UISwipeGestureRecognizerDirectionRight: [self remotePressed:UIPressTypeRightArrow]; break;
+        case UISwipeGestureRecognizerDirectionUp: [self remotePressed:UIPressTypeUpArrow]; break;
+        case UISwipeGestureRecognizerDirectionDown: [self remotePressed:UIPressTypeDownArrow]; break;
+        default: break;
     }
 }
 
@@ -107,7 +153,77 @@ static NSString *Tr(NSString *ru, NSString *en) {
                                        @"WebKit is unavailable on this version of tvOS.")];
 }
 
+- (NSString *)backupKey {
+    return [@"lampa.backup." stringByAppendingString:Origin(self.server)];
+}
+
+- (void)saveBackup:(NSDictionary *)values {
+    if (!values.count) return;
+    [NSUserDefaults.standardUserDefaults setObject:@{@"settings":values, @"date":[NSDate date]} forKey:self.backupKey];
+}
+
+- (void)captureBackup:(BOOL)notify {
+    NSURL *server = self.server;
+    Class<LampyrisContentWorld> world = NSClassFromString(@"WKContentWorld");
+    NSString *script = @"if(location.origin!==new URL(url).origin)return null;"
+        "return Object.fromEntries(keys.map(k=>[k,localStorage.getItem(k)]).filter(([k,v])=>v!==null && v.length<=128));";
+    [self.web callAsyncJavaScript:script arguments:@{@"url":server.absoluteString, @"keys":LampaKeys()} inFrame:nil
+        inContentWorld:[world pageWorld] completionHandler:^(id values, NSError *error) {
+            if (![server isEqual:self.server]) return;
+            BOOL ok = !error && [values isKindOfClass:NSDictionary.class] && [values count]>0;
+            if (ok) [self saveBackup:values];
+            if (notify) [self showMessage:ok ? Tr(@"Настройки сохранены на Apple TV.", @"Settings saved on Apple TV.")
+                : Tr(@"Пока нет настроек для сохранения.", @"No settings available to save.")];
+        }];
+}
+
+- (void)addRestoreAction:(UIAlertController *)alert dismissPrompt:(void (^)(void))dismissPrompt {
+    NSDictionary *backup = [NSUserDefaults.standardUserDefaults dictionaryForKey:self.backupKey];
+    NSDictionary *values = backup[@"settings"];
+    if (!values.count) return;
+    NSDate *date = backup[@"date"];
+    NSString *stamp = [NSDateFormatter localizedStringFromDate:date dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle];
+    NSString *title = [NSString stringWithFormat:@"%@ · %@", Tr(@"Восстановить настройки", @"Restore settings"), stamp];
+    NSURL *server = self.server;
+    [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        if (dismissPrompt) dismissPrompt();
+        NSString *script = @"if(location.origin!==new URL(url).origin)return false;"
+            "const old=new Map();try{for(const [k,v] of Object.entries(values)){old.set(k,localStorage.getItem(k));localStorage.setItem(k,v)}return true}"
+            "catch(e){for(const [k,v] of old){if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v)}return false}";
+        Class<LampyrisContentWorld> world = NSClassFromString(@"WKContentWorld");
+        [self.web callAsyncJavaScript:script arguments:@{@"url":server.absoluteString, @"values":values} inFrame:nil inContentWorld:[world pageWorld]
+            completionHandler:^(id restored, NSError *error) {
+                if (![self.server isEqual:server]) return;
+                if (!error && [restored isEqual:@YES]) {
+                    [NSUserDefaults.standardUserDefaults setObject:values forKey:[@"lampa.preferences." stringByAppendingString:Origin(server)]];
+                    NSMutableDictionary *full = [self.preferences.storedSettings mutableCopy] ?: [NSMutableDictionary new];
+                    [full addEntriesFromDictionary:values];
+                    [self.preferences writeSettings:full];
+                    [self loadServer];
+                } else [self showMessage:Tr(@"Не удалось восстановить настройки.", @"Could not restore settings.")];
+            }];
+    }]];
+}
+
 - (void)loadServer {
+    self.preferences.origin = Origin(self.server);
+    NSString *key = [@"lampa.preferences." stringByAppendingString:self.preferences.origin];
+    NSDictionary *latest = [NSUserDefaults.standardUserDefaults dictionaryForKey:key];
+    NSDictionary *backup = [NSUserDefaults.standardUserDefaults dictionaryForKey:self.backupKey];
+    NSMutableDictionary *saved = [backup[@"settings"] mutableCopy] ?: [NSMutableDictionary new];
+    if (latest) [saved addEntriesFromDictionary:latest];
+    if (saved.count && ![NSUserDefaults.standardUserDefaults objectForKey:self.backupKey]) [self saveBackup:saved];
+    NSDictionary *full = self.preferences.storedSettings;
+    NSLog(@"Lampa settings startup: %lu mirrored keys, %lu legacy keys", (unsigned long)full.count, (unsigned long)saved.count);
+    self.preferences.generation = NSUUID.UUID.UUIDString;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@[self.server.absoluteString, self.preferences.generation, full ?: saved] options:0 error:nil];
+    NSString *arguments = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    NSURL *mirrorURL = [NSBundle.mainBundle URLForResource:@"StorageMirror" withExtension:@"js"];
+    NSString *mirror = [NSString stringWithContentsOfURL:mirrorURL encoding:NSUTF8StringEncoding error:nil];
+    NSString *script = [NSString stringWithFormat:@"%@(...%@);", mirror, arguments];
+    [self.contentController removeAllUserScripts];
+    id<TVUserScript> userScript = [NSClassFromString(@"WKUserScript") alloc];
+    [self.contentController addUserScript:[userScript initWithSource:script injectionTime:0 forMainFrameOnly:YES]];
     [self.web loadRequest:[NSURLRequest requestWithURL:self.server]];
 }
 
@@ -143,6 +259,7 @@ static NSString *Tr(NSString *ru, NSString *en) {
         if (url) {
             owner.server = url;
             [NSUserDefaults.standardUserDefaults setObject:url.absoluteString forKey:ServerKey];
+            TVSaveValue(ServerKey, url.absoluteString);
             [owner loadServer];
         } else {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -150,6 +267,10 @@ static NSString *Tr(NSString *ru, NSString *en) {
             });
         }
     }]];
+    [alert addAction:[UIAlertAction actionWithTitle:Tr(@"Сохранить настройки", @"Save settings") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self captureBackup:YES];
+    }]];
+    [self addRestoreAction:alert dismissPrompt:nil];
     [alert addAction:[UIAlertAction actionWithTitle:Tr(@"Отмена", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -164,17 +285,40 @@ static NSString *Tr(NSString *ru, NSString *en) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self showServerSettings]; });
         return;
     }
-    if (![prompt isEqualToString:@"lampyris:password"] || !frame.isMainFrame ||
+    BOOL passwordPrompt = [prompt isEqualToString:@"lampyris:password"];
+    BOOL textPrompt = [prompt isEqualToString:@"lampyris:text"];
+    if ((!passwordPrompt && !textPrompt) || !frame.isMainFrame ||
         ![Origin(self.server) isEqualToString:Origin(frame.request.URL)] ||
         self.presentedViewController || !self.view.window) {
         reply(nil);
         return;
     }
+    if (textPrompt) {
+        NSData *data = [defaultText dataUsingEncoding:NSUTF8StringEncoding];
+        id params = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![params isKindOfClass:NSDictionary.class]) { reply(nil); return; }
+        NSString *title = [params[@"title"] isKindOfClass:NSString.class] ? params[@"title"] : nil;
+        UIAlertController *editor = [UIAlertController alertControllerWithTitle:title.length ? title : Tr(@"Ввод текста", @"Text input")
+            message:nil preferredStyle:UIAlertControllerStyleAlert];
+        [editor addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.text = [params[@"value"] isKindOfClass:NSString.class] ? params[@"value"] : @"";
+            field.returnKeyType = UIReturnKeyDone;
+        }];
+        UITextField *field = editor.textFields.firstObject;
+        [editor addAction:[UIAlertAction actionWithTitle:Tr(@"Готово", @"Done") style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action){ reply(field.text ?: @""); }]];
+        [editor addAction:[UIAlertAction actionWithTitle:Tr(@"Отмена", @"Cancel") style:UIAlertActionStyleCancel
+            handler:^(UIAlertAction *action){ reply(nil); }]];
+        [self presentViewController:editor animated:YES completion:^{ [field becomeFirstResponder]; }];
+        return;
+    }
+    NSString *account = [@"password." stringByAppendingString:Origin(self.server)];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:Tr(@"Пароль", @"Password")
         message:self.server.host preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.placeholder = Tr(@"Введите пароль", @"Enter password");
         field.secureTextEntry = YES;
+        field.text = TVReadValue(account);
         field.textContentType = UITextContentTypePassword;
         field.autocapitalizationType = UITextAutocapitalizationTypeNone;
         field.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -185,8 +329,10 @@ static NSString *Tr(NSString *ru, NSString *en) {
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             NSString *password = field.text;
             field.text = nil;
+            TVSaveValue(account, password);
             reply(password.length ? password : nil);
         }]];
+    [self addRestoreAction:alert dismissPrompt:^{ field.text = nil; reply(nil); }];
     [alert addAction:[UIAlertAction actionWithTitle:Tr(@"Отмена", @"Cancel")
         style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
             field.text = nil;
@@ -246,6 +392,7 @@ static NSString *Tr(NSString *ru, NSString *en) {
     [self.web evaluateJavaScript:script completionHandler:^(id credentials, NSError *error) {
         self.choosingPlayer = NO;
         if (self.presentedViewController || ![Origin(self.server) isEqual:Origin(self.web.URL)]) return;
+        if (!error && credentials) [self captureBackup:NO];
         if (infuse) {
             NSDictionary *metadata = [credentials isKindOfClass:NSDictionary.class] ? credentials : @{};
             NSMutableDictionary *receipts = [NSMutableDictionary dictionary];
@@ -356,6 +503,10 @@ static NSString *Tr(NSString *ru, NSString *en) {
         decisionHandler(LampyrisCancel);
         if (source.isMainFrame && [trustedOrigin isEqualToString:Origin(source.request.URL)] &&
             [trustedOrigin isEqualToString:Origin(self.web.URL)]) {
+            if ([scheme isEqual:@"lampa"] && [url.host.lowercaseString isEqual:@"openkeyboard"]) {
+                [self.web evaluateJavaScript:@"window.lampyrisEditKeyboardField?.()" completionHandler:nil];
+                return;
+            }
             if ([scheme isEqual:@"lampa"] && [url.host.lowercaseString isEqual:@"showadvancedmenu"]) [self showServerSettings];
             else [self openVideo:url];
         }
@@ -370,6 +521,17 @@ static NSString *Tr(NSString *ru, NSString *en) {
     } else {
         decisionHandler(LampyrisCancel);
         if (configuredPage && source.isMainFrame) [self.web loadRequest:action.request];
+    }
+}
+
+- (void)webViewWebContentProcessDidTerminate:(id)webView {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (!self.lastWebRecovery || now - self.lastWebRecovery > 30) {
+        self.lastWebRecovery = now;
+        [self loadServer];
+    } else {
+        [self showMessage:Tr(@"Страница Lampa остановилась повторно. Нажмите ▶︎/Ⅱ, чтобы открыть адрес сервера ещё раз.",
+                             @"Lampa stopped again. Press Play/Pause to reopen the server address.")];
     }
 }
 
@@ -415,6 +577,10 @@ static NSString *Tr(NSString *ru, NSString *en) {
     self.window.rootViewController = self.controller;
     [self.window makeKeyAndVisible];
     [self scene:scene openURLContexts:options.URLContexts];
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene {
+    [self.controller.web evaluateJavaScript:@"window.lampyrisFlushStorage?.()" completionHandler:nil];
 }
 
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {

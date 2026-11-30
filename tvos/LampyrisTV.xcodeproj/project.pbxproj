@@ -25,6 +25,7 @@
         B00000000000000000000004 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000003,); runOnlyForDeploymentPostprocessing = 0; };
 		A0000000000000000000000B /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000005 /* main.m */; };
 		A0000000000000000000000C /* Remote.js in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000006 /* Remote.js */; };
+		BA000000000000000000000C /* StorageMirror.js in Resources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000006 /* StorageMirror.js */; };
 		A00000000000000000000017 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000015 /* InfoPlist.strings */; };
 /* End PBXBuildFile section */
 
@@ -32,6 +33,7 @@
 		B00000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A00000000000000000000005 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
 		A00000000000000000000006 /* Remote.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Remote.js; sourceTree = "<group>"; };
+		BA0000000000000000000006 /* StorageMirror.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = StorageMirror.js; sourceTree = "<group>"; };
 		A00000000000000000000007 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A00000000000000000000008 /* LampyrisTV.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = LampyrisTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000016 /* ru */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ru; path = ru.lproj/InfoPlist.strings; sourceTree = "<group>"; };
@@ -44,6 +46,7 @@
 				C00000000000000000000000, C00000000000000000000002, C00000000000000000000004, C00000000000000000000006, B00000000000000000000007, B00000000000000000000005, B00000000000000000000008,
 				A00000000000000000000005 /* main.m */,
 				A00000000000000000000006 /* Remote.js */,
+				BA0000000000000000000006 /* StorageMirror.js */,
 				A00000000000000000000007 /* Info.plist */,
 				A00000000000000000000015 /* InfoPlist.strings */,
 				A00000000000000000000003 /* Products */,
@@ -113,6 +116,7 @@
 			files = (
 				B00000000000000000000009,
 				A0000000000000000000000C /* Remote.js in Resources */,
+				BA000000000000000000000C /* StorageMirror.js in Resources */,
 				A00000000000000000000017 /* InfoPlist.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

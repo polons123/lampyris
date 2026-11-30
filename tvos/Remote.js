@@ -60,6 +60,9 @@
         if (root.matches(posterSelector)) restoreTitle(root);
         root.querySelectorAll(posterSelector).forEach(restoreTitle);
     }
+    document.addEventListener('focus', event => {
+        if (event.target.matches?.('.simple-keyboard-input')) event.target.readOnly = true;
+    }, true);
     restorePosters(document.body);
     new MutationObserver(records => {
         for (const record of records) {
@@ -80,6 +83,30 @@
     const initialCard = document.querySelector('.selector.focus');
     if (initialCard) highlightCard(initialCard);
 
+    let editingSearch = false;
+    window.lampyrisEditKeyboardField = async function () {
+        const selector = '.simple-keyboard input.simple-keyboard-input, .simple-keyboard textarea.simple-keyboard-input';
+        const active = document.activeElement;
+        const field = active?.matches?.(selector) ? active :
+            Array.from(document.querySelectorAll(selector)).find(element => element.getClientRects().length);
+        if (!field || editingSearch) return;
+        editingSearch = true;
+        field.readOnly = true;
+        field.blur();
+        let value;
+        try {
+            value = await window.webkit.messageHandlers.lampyrisSearch.postMessage(field.value);
+        } catch {
+            return;
+        } finally {
+            editingSearch = false;
+        }
+        if (value === null || !field.isConnected) return;
+        field.value = value;
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        field.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+    };
+
     const keys = {
         13: ['Enter', 'Enter'],
         27: ['Escape', 'Escape'],
@@ -90,6 +117,10 @@
     };
 
     window.lampyrisTVKey = function (keyCode) {
+        if (keyCode === 13 && document.querySelector('.simple-keyboard-input.focus, .simple-keyboard-input:focus')) {
+            window.lampyrisEditKeyboardField();
+            return;
+        }
         const controller = window.Lampa?.Controller;
         const direction = {37: 'left', 38: 'up', 39: 'right', 40: 'down'}[keyCode];
         if (direction && typeof controller?.move === 'function') {
@@ -156,6 +187,12 @@
                     typeof callback === 'function') {
                     const password = window.prompt('lampyris:password');
                     if (password) callback(password);
+                    return;
+                }
+                if (typeof callback === 'function' && storage.get('keyboard_type', 'lampa') !== 'lampa') {
+                    window.webkit.messageHandlers.lampyrisSearch.postMessage(String(params?.value ?? ''))
+                        .then(text => { if (typeof text === 'string') callback(text); })
+                        .catch(() => {});
                     return;
                 }
                 return edit.apply(this, arguments);
@@ -373,7 +410,7 @@
                         if (source) Object.assign(source, { percent, time, duration });
                     });
                 }
-                return [{ url, token, selected, artwork, coverTitle, media: { matchRate: String(storage.get('lampyris_mpv_match_rate', true)) !== 'false', torBoxKey: item.torBoxKey || '', statsAddress: !item.torBoxKey && torrentStatURL(url) ? url : '', torrentDetails: torrentDetails(entry, current), tmdb: Number(card?.id) || 0,
+                return [{ url, token, selected, artwork, coverTitle, media: { seekStep: Number(storage.get('lampyris_mpv_seek_step', 10)), matchRate: String(storage.get('lampyris_mpv_match_rate', true)) !== 'false', torBoxKey: item.torBoxKey || '', statsAddress: !item.torBoxKey && torrentStatURL(url) ? url : '', torrentDetails: torrentDetails(entry, current), tmdb: Number(card?.id) || 0,
                     imdb: card?.imdb_id || card?.external_ids?.imdb_id || '', series: !!series,
                     season: Number(season) || 0, episode: Number(episode) || 0,
                     seriesKey: series && card?.id ? JSON.stringify([profile, card.id]) : '' }, resumeID: identity || hash ? JSON.stringify([profile, identity || hash]) : '',
@@ -412,6 +449,15 @@
                     }
                 });
             }
+            const stepKey = 'lampyris_mpv_seek_step';
+            if (api && !api.getParam('player')?.some(row => row.param.name === stepKey)) {
+                api.addParam({
+                    component: 'player',
+                    param: { name: stepKey, type: 'select', default: '10',
+                        values: { 5: '5 с', 10: '10 с', 15: '15 с', 30: '30 с', 60: '60 с' } },
+                    field: { name: 'Шаг перемотки кнопками', description: 'Назад и вперёд в mpv' }
+                });
+            }
             const players = { tvos: 'mpv', infuse: 'Infuse', inner: '#{settings_param_player_inner}' };
             for (const name of ['player', 'player_torrent', 'player_iptv']) {
                 const defaultPlayer = name === 'player_iptv' ? 'inner' : 'tvos';
@@ -425,7 +471,7 @@
             if (event.type === 'ready') configurePlayers();
         });
         if (!storage.get('lampyris_tv_configured', false)) {
-            storage.set('keyboard_type', 'lampa');
+            if (!storage.get('keyboard_type', '')) storage.set('keyboard_type', 'lampa');
             storage.set('lampyris_tv_configured', true);
         }
     }
