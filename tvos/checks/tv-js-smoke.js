@@ -4,7 +4,7 @@ const prefs = {};
 var window = {
     appready: true,
     location: {protocol:'http:'},
-    Lampa: { Params: {select() {}}, Player: {listener: {follow(_, fn) { this.external = fn; }}}, Storage: {
+    Lampa: { Params: {select() {}}, Player: {listener: {follow(event, fn) { this[event] = fn; }}}, Storage: {
         field: key => prefs[key], value: key => prefs[key],
         get: (key, fallback) => Object.hasOwn(prefs, key) ? prefs[key] : fallback,
         set: (key, value) => { prefs[key] = value; }

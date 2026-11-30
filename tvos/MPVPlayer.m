@@ -354,11 +354,17 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
     self.coverImage.image = nil;
     [self.artTask cancel];
     NSURL *art = item[@"artwork"];
+    NSLog(@"Lampyris mpv loading: title=%@, poster=%@", self.coverTitle.text, [art isKindOfClass:NSURL.class] ? @"provided" : @"missing");
     if ([art isKindOfClass:NSURL.class]) {
         __weak MPVPlayer *owner = self;
         self.artTask = [PlayerServices artwork:art completion:^(NSData *data){
             MPVPlayer *p = owner;
-            if (data && p.items[p.itemIndex] == item && !p.cover.hidden) p.coverImage.image = [UIImage imageWithData:data];
+            if (p && p.items[p.itemIndex] == item && !p.cover.hidden) {
+                p.coverImage.image = data ? [UIImage imageWithData:data] : nil;
+                CGImageRef image = p.coverImage.image.CGImage;
+                if (image) NSLog(@"Lampyris mpv poster decoded: %zu x %zu", CGImageGetWidth(image), CGImageGetHeight(image));
+                else NSLog(@"Lampyris mpv loading poster: unavailable");
+            }
         }];
     }
 }
@@ -419,6 +425,7 @@ static UIButton *TransportButton(NSString *label, NSString *symbol, id target, S
 
 - (void)loadURL:(NSURL *)url {
     [self set:@"pause" value:@"no"];
+    [self set:@"force-media-title" value:self.heading.text ?: @""];
     const char *cmd[] = {"loadfile",url.absoluteString.UTF8String,"replace",NULL};
     if (mpv_command_async(_player,1,cmd)<0) [self playbackFailed];
 }

@@ -16,6 +16,20 @@
     focusStyle.textContent = `
         .head__action.appleTV_showadvancedmenu { display: none !important; }
         .card-episode.focus:has(> .lampyris-focus-ring) .full-episode::after { display: none !important; }
+        .category-full:has(> .all-releases-card) {
+            width: 100%;
+            box-sizing: border-box;
+            padding-inline: 1em;
+            column-gap: 0;
+        }
+        .category-full > .card.all-releases-card {
+            box-sizing: border-box;
+            flex: 0 0 calc(100% / 6) !important;
+            width: calc(100% / 6) !important;
+            max-width: none !important;
+            min-width: 0;
+            margin-inline: 0;
+        }
         .card:has(> .card__view) > .card__title {
             display: -webkit-box !important;
             visibility: visible !important;
@@ -55,7 +69,7 @@
             name.textContent = 'Адрес';
             const icon = folder.querySelector('.settings-folder__icon');
             if (icon) icon.textContent = '⌁';
-            if ($) $(folder).off('hover:enter').on('hover:enter', () => window.prompt('lampyris:server'));
+            if ($) $(folder).off('hover:enter').on('hover:enter', () => window.location.assign('lampa://showadvancedmenu'));
         }
         if (root.matches(posterSelector)) restoreTitle(root);
         root.querySelectorAll(posterSelector).forEach(restoreTitle);
@@ -121,6 +135,10 @@
             window.lampyrisEditKeyboardField();
             return;
         }
+        if (keyCode === 13 && document.querySelector('.settings-folder[data-component="lampyris-server"].focus, .settings-folder.appletv-setting.focus')) {
+            window.location.assign('lampa://showadvancedmenu');
+            return;
+        }
         const controller = window.Lampa?.Controller;
         const direction = {37: 'left', 38: 'up', 39: 'right', 40: 'down'}[keyCode];
         if (direction && typeof controller?.move === 'function') {
@@ -179,6 +197,11 @@
     function configureLampa() {
         const storage = window.Lampa && window.Lampa.Storage;
         if (!storage) return;
+        window.lampyrisRefreshLibrary = () => {
+            const events = window.Lampa.Listener;
+            events?.send?.('lampac', { name: 'bookmark_pullFromServer' });
+            events?.send?.('lampac', { type: 'timecode_pullFromServer' });
+        };
         window.Lampa.Settings?.listener?.follow('open', event => {
             if (event.name !== 'main' || document.documentElement.hasAttribute('data-lampyris-media-settings')) return;
             // Lampa initializes focus from the menu rows. CSS-hidden rows can still take that focus.
@@ -213,7 +236,7 @@
             const card = event.data?.movie || event.object?.card;
             if (!card) return;
             const root = event.body?.[0] || event.body;
-            const image = root?.querySelector?.('.full-start__background');
+            const image = root?.querySelector?.('.full-start-new__poster img, .full-start__poster img, img.full--poster') || root?.querySelector?.('.full-start__background');
             fullCard = { ...card, image };
         });
         let selectedRelease;
@@ -241,17 +264,47 @@
             }
             return rows.join('\n');
         }
+        const torr = window.Lampa.Torserver;
+        const torrent = window.Lampa.Torrent;
+        if (typeof torr?.my === 'function' && typeof torrent?.open === 'function') {
+            let library = new Map();
+            const my = torr.my;
+            torr.my = function (success, ...args) {
+                return my.call(this, rows => {
+                    if (Array.isArray(rows)) library = new Map(rows.map(row => [row.hash, row]));
+                    success(rows);
+                }, ...args);
+            };
+            const open = torrent.open;
+            torrent.open = function (hash, movie, ...args) {
+                const row = library.get(hash);
+                if (row && window.Lampa.Activity?.active?.()?.component === 'mytorrents') {
+                    const stored = row.data?.movie;
+                    const card = { ...stored, ...movie };
+                    if (!card.name && !card.title) card.title = row.title?.replace(/^\[LAMPA\]\s*/, '');
+                    if (!card.poster_path && !card.poster) card.poster = row.poster;
+                    return open.call(this, hash, card, ...args);
+                }
+                return open.call(this, hash, movie, ...args);
+            };
+        }
         let torrentSelection;
         window.Lampa.Listener?.follow('torrent_file', event => {
-            if (event.type === 'onenter') torrentSelection = event.element;
+            if (event.type === 'render' && event.element && event.params?.movie) {
+                const card = event.params.movie;
+                const poster = [card.poster_path && window.Lampa.Api?.img?.(card.poster_path, 'w500'), card.poster, card.img]
+                    .find(value => typeof value === 'string' && value && !/img_broken/i.test(value));
+                if (poster) event.element.background = poster;
+            }
+            if (event.type === 'onenter') torrentSelection = { ...event.element, card: event.params?.movie || event.element?.card };
         });
         let lastExternal;
-        window.Lampa.Player?.listener?.follow('external', data => { lastExternal = data; });
+        window.Lampa.Player?.listener?.follow('external', data => { lastExternal = data; captureInfuseNames(data); });
         const pageSession = Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-');
         let progressSession = 0;
         const progressWriters = new Map();
         window.lampyrisSaveProgress = (token, time, duration) => {
-            if (duration > 0 && time >= 0) progressWriters.get(token)?.(time, duration);
+            if (Number.isFinite(time) && time >= 0 && Number.isFinite(duration) && duration >= 0) progressWriters.get(token)?.(time, duration);
         };
         const mediaExtension = /\.(mkv|mp4|m4v|mov|avi|ts|m2ts|webm|m3u8)$/i;
         function infuseName(url, entry, item, card, season, episode) {
@@ -265,14 +318,17 @@
                 stream.searchParams.get('filename'), segment].map(leaf);
             const useful = value => value && !/^(?:file|movie|video|download|stream|master|index|[a-f0-9-]{20,}|\d+)(?:\..*)?$/i.test(value);
             const file = candidates.find(name => useful(name) && mediaExtension.test(name));
-            if (file) return file;
-            const text = [card?.title, card?.name, card?.original_title, card?.original_name, item.title, item.name, entry.title, entry.name]
-                .find(value => typeof value === 'string' && useful(value.trim()) && !/^https?:/i.test(value));
-            if (!text) return '';
+            const text = [card?.title, card?.name, card?.original_title, card?.original_name, entry.first_title, item.first_title, item.title, item.name, entry.title, entry.name]
+                .find(value => typeof value === 'string' && useful(value.trim()) && !/^https?:/i.test(value) && !mediaExtension.test(value.trim()));
+            if (!text) return file || '';
             let title = text.trim().replace(/[\\/]/g, ' ');
             if (episode != null && !/s\d+e\d+/i.test(title))
                 title += ' S' + String(season ?? 1).padStart(2,'0') + 'E' + String(episode).padStart(2,'0');
-            else if (episode == null) {
+            else if (episode == null && season != null) {
+                const label = [entry.episode_title, entry.episode_name, entry.title, entry.name].find(v =>
+                    typeof v === 'string' && useful(v.trim()) && !mediaExtension.test(v) && !/[\\/]/.test(v) && v.trim() !== text.trim());
+                if (label) title += ' — ' + label.trim();
+            } else if (episode == null) {
                 const year = String(card?.release_date || '').slice(0,4);
                 if (/^\d{4}$/.test(year) && !title.includes(year)) title += ' (' + year + ')';
             }
@@ -354,12 +410,25 @@
                 Object.values(item.quality || {}).some(value => streamKey(value) === target));
             const candidates = [lastExternal, L.Player?.playdata?.(), torrentSelection].filter(matches);
             const current = candidates[0] || {};
+            const matchingCards = candidates.flatMap(data => [data.card, data.movie]);
             const lists = [...candidates.map(data => data.playlist), playlist, L.PlayerPlaylist?.get?.()]
                 .filter(list => Array.isArray(list) && list.some(matches));
             const items = lists.reduce((best, list) => list.length > best.length ? list : best, []);
             if (!items.length) items.push(current);
             const index = Math.max(0, items.findIndex(matches));
             const active = L.Activity?.active?.();
+            // Provider screens can sit above the detail page without carrying its movie.
+            const history = L.Activity?.all?.() || [];
+            let detail;
+            for (let i = history.length - 1; i >= 0; --i) {
+                const page = history[i];
+                if (page.component === 'full') {
+                    detail = page.movie || page.card ||
+                        (page.id != null && String(page.id) === String(fullCard?.id) ? fullCard : null);
+                    break;
+                }
+                if (['main', 'category', 'search', 'favorite'].includes(page.component)) break;
+            }
             progressSession++;
             progressWriters.clear();
             const results = items.flatMap((item, i) => {
@@ -369,23 +438,33 @@
                 if (!/^https?:\/\//i.test(url)) return [];
                 const timing = (selected && (segments || current.segments)) || item.segments;
                 const entry = selected ? { ...item, ...current } : item;
-                const cards = [entry.card, entry.movie, current.card, current.movie, active?.movie, active?.card];
+                const cards = [entry.card, entry.movie, current.card, current.movie, ...matchingCards, active?.movie, active?.card, detail];
                 const fromDetail = ['online', 'torrents', 'torrent'].includes(active?.component);
                 const sameTitle = entry.first_title && [fullCard?.name, fullCard?.title].includes(entry.first_title);
                 const card = cards.find(candidate => candidate?.id) || ((fromDetail || sameTitle) ? fullCard : null);
                 const remembered = card && fullCard && String(card.id) === String(fullCard.id) ? fullCard : null;
-                const coverCards = [remembered, ...cards];
+                const coverCards = [remembered, ...cards, card];
                 const titleCard = coverCards.find(candidate => candidate?.title || candidate?.name || candidate?.original_title || candidate?.original_name);
-                const artCard = coverCards.find(c => c && (c.desktopBackdrop || c.backdrop_path || c.background_image || c.poster_path || c.img || c.poster));
-                let artwork = remembered?.image?.currentSrc || remembered?.image?.src || artCard?.desktopBackdrop || artCard?.backdrop_path || artCard?.background_image ||
-                    artCard?.poster_path || artCard?.img || artCard?.poster || entry.img || entry.thumbnail || '';
-                try {
-                    if (artwork && !/^(https?:)?\/\//i.test(artwork)) artwork = L.Api.img(artwork, 'w1280');
-                    if (artwork) artwork = new URL(artwork, window.location.href).href;
-                } catch { artwork = ''; }
-                const coverTitle = titleCard?.title || titleCard?.name || entry.first_title || entry.title || entry.name || '';
+                const images = [...coverCards, entry, ...candidates].filter(Boolean);
+                const artworkSources = [
+                    ...images.flatMap(c => [c.backdrop_path, c.desktopBackdrop]),
+                    ...images.flatMap(c => [c.poster_path, c.poster, c.img, c.image?.currentSrc, c.image?.src, c.background_image, c.thumbnail])
+                ];
+                let artwork = '';
+                for (const source of artworkSources) {
+                    if (typeof source !== 'string' || !source.trim() || /img_broken|^data:/i.test(source)) continue;
+                    try {
+                        const path = /^\/[\w.-]+$/.test(source) ? L.Api.img(source, 'original') : source;
+                        const url = new URL(path, window.location.href);
+                        if (!/^https?:$/.test(url.protocol)) continue;
+                        if (!url.search && /\/t\/p\/w\d+\//.test(url.pathname))
+                            url.pathname = url.pathname.replace(/(\/t\/p\/)w\d+\//, '$1original/');
+                        artwork = url.href;
+                        break;
+                    } catch {}
+                }
                 const source = entry.timeline || item.timeline;
-                const episodeText = [entry.title, entry.path, url].join(' ');
+                const episodeText = [entry.title, entry.filename, entry.path, url].join(' ');
                 const tagged = episodeText.match(/S(\d{1,2})[. :_-]*E(\d{1,3})/i);
                 const episode = Number(entry.episode || entry.episode_number || source?.episode || tagged?.[2] ||
                     entry.title?.match?.(/(?:серия|episode)\s*(\d+)/i)?.[1]) || null;
@@ -408,21 +487,33 @@
                 const token = pageSession + ':' + progressSession + ':' + i;
                 const profile = L.Timeline?.filename?.() || 'local';
                 if (source?.handler || timeline?.handler) {
+                    let historyChecked = false;
+                    const profileID = storage.get('lampac_profile_id', '');
                     progressWriters.set(token, (time, duration) => {
-                        const percent = Math.min(100, Math.round(time * 100 / duration));
+                        if (profileID !== storage.get('lampac_profile_id', '') || profile !== (L.Timeline?.filename?.() || 'local')) return;
+                        if (!historyChecked && time > 0 && card?.id && (card.title || card.name)) {
+                            historyChecked = true;
+                            if (!L.Favorite?.check?.(card)?.history) L.Favorite?.add?.('history', card, 100);
+                        }
+                        duration ||= Number(timeline?.duration) || Number(source?.duration) || 0;
+                        const percent = duration > 0 ? Math.min(100, Math.round(time * 100 / duration)) : 0;
                         if (timeline?.handler && link) timeline.handler(percent, time, duration);
                         else if (source?.handler) source.handler(percent, time, duration);
                         else timeline.handler(percent, time, duration);
                         if (source) Object.assign(source, { percent, time, duration });
                     });
                 }
-                return [{ url, token, selected, artwork, coverTitle, media: { seekStep: Number(storage.get('lampyris_mpv_seek_step', 10)), matchRate: String(storage.get('lampyris_mpv_match_rate', true)) !== 'false', torBoxKey: item.torBoxKey || '', statsAddress: !item.torBoxKey && torrentStatURL(url) ? url : '', torrentDetails: torrentDetails(entry, current), tmdb: Number(card?.id) || 0,
+                const filename = infuseName(url, { ...entry, first_title: entry.first_title || candidates.find(data => data.first_title)?.first_title }, item, titleCard, season, episode);
+                const captured = infuseNames.get(infuseStreamKey(url));
+                const displayName = titleCard ? (filename || captured || '') : (captured || filename);
+                const title = displayName.replace(mediaExtension, '') || entry.first_title || entry.title || entry.name || '';
+                return [{ url, token, selected, artwork, coverTitle: title, media: { seekStep: Number(storage.get('lampyris_mpv_seek_step', 10)), matchRate: String(storage.get('lampyris_mpv_match_rate', true)) !== 'false', torBoxKey: item.torBoxKey || '', statsAddress: !item.torBoxKey && torrentStatURL(url) ? url : '', torrentDetails: torrentDetails(entry, current), tmdb: Number(card?.id) || 0,
                     imdb: card?.imdb_id || card?.external_ids?.imdb_id || '', series: !!series,
                     season: Number(season) || 0, episode: Number(episode) || 0,
                     seriesKey: series && card?.id ? JSON.stringify([profile, card.id]) : '' }, resumeID: identity || hash ? JSON.stringify([profile, identity || hash]) : '',
-                    filename: infuseName(url, entry, item, titleCard, season, episode),
+                    filename,
                     duration: Number(progress?.duration) || Number(timeline?.duration) || Number(source?.duration) || 0,
-                    resume: Number(progress?.time) || 0, resumeUpdated: Number(progress?.updated) || 0, title: episode && coverTitle ? coverTitle + ' · S' + String(season).padStart(2, '0') + 'E' + String(episode).padStart(2, '0') : String(coverTitle || item.title || item.name || ''),
+                    resume: Number(progress?.time) || 0, resumeUpdated: Number(progress?.updated) || 0, title,
                     skip: Array.isArray(timing?.skip) ? timing.skip : [],
                     credentials: window.lampyrisStreamCredentials(url) }];
             });
@@ -434,10 +525,100 @@
             }
             return results;
         };
-        window.lampyrisInfuseItems = (address, playlist, segments, addresses) => {
+        // A release opened directly from a torrent library can have only a filename.
+        window.lampyrisMPVItems = async (address, playlist, segments) => {
             const items = window.lampyrisPlaybackItems(address, playlist, segments);
-            return Object.fromEntries(addresses.map(url => [url, items.find(item => item.url === url) ||
-                { filename: infuseName(url, {}, {}, null), credentials: window.lampyrisStreamCredentials(url) }]));
+            const selected = items.find(row => row.selected);
+            if (!selected) return items;
+            const describe = row => {
+                const text = row.title || '';
+                const suffix = /(?:^|[ ._(\[-])((?:19|20)\d{2}|S\d{1,2}E\d{1,3}|(?:2160|1080|720)p|UHD|Blu-?Ray|WEB[.-]?DL|REMUX)(?=$|[ ._)\]-])/i.exec(text);
+                const release = suffix && (!/^\d{4}$/.test(suffix[1]) || /(?:2160p|1080p|720p|UHD|Blu-?Ray|WEB[.-]?DL|REMUX|Hybrid)/i.test(text.slice(suffix.index)) || text.endsWith('(' + suffix[1] + ')'));
+                const name = (release ? text.slice(0, suffix.index) : text).replace(/[._]+/g, ' ').trim();
+                const year = text.match(/(?:^|\D)((?:19|20)\d{2})(?:\D|$)/)?.[1];
+                return { name, year: release ? year : undefined, release: !!release };
+            };
+            const query = describe(selected);
+            if (!query.name || (!query.release && selected.artwork)) return items;
+            const series = selected.media.series;
+            const format = (name, row, year) => {
+                if (row.media.episode) return name + ' S' + String(row.media.season || 1).padStart(2, '0') + 'E' + String(row.media.episode).padStart(2, '0');
+                return year && !series ? name + ' (' + year + ')' : name;
+            };
+            const related = items.filter(row => describe(row).name === query.name);
+            if (query.release) for (const row of related) row.coverTitle = row.title = format(query.name, row, query.year);
+            const api = window.Lampa.Api;
+            if (selected.artwork || !api?.sources?.tmdb?.get) return items;
+            const norm = str => String(str || '').toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}\p{N}]/gu, '');
+            const type = series ? 'tv' : 'movie';
+            const card = await new Promise(resolve => {
+                const timer = setTimeout(() => resolve(null), 3000);
+                const finish = result => { clearTimeout(timer); resolve(result); };
+                try {
+                    const done = data => {
+                        const matches = (data?.results || []).filter(c =>
+                            [c.title, c.name, c.original_title, c.original_name].some(t => norm(t) === norm(query.name)) &&
+                            (!query.year || (c.release_date || c.first_air_date || '').startsWith(query.year)));
+                        finish(matches.length === 1 ? matches[0] : null);
+                    };
+                    if (selected.media.tmdb) api.sources.tmdb.get(type + '/' + selected.media.tmdb, {}, finish, () => finish(null));
+                    else api.sources.tmdb.get('search/' + type, { query: encodeURIComponent(query.name), page: 1 }, done, () => finish(null));
+                } catch { finish(null); }
+            });
+            const imagePath = card?.backdrop_path || card?.poster_path;
+            if (imagePath) {
+                let artwork;
+                try { artwork = new URL(api.img(imagePath, 'original'), window.location.href).href; }
+                catch { return items; }
+                for (const row of related) {
+                    row.artwork ||= artwork;
+                    if (query.release) row.coverTitle = row.title = format(card.title || card.name || query.name, row, query.year);
+                }
+            }
+            return items;
+        };
+        function infuseStreamKey(value) {
+            try {
+                const stream = new URL(value, window.location.href);
+                const hash = stream.searchParams.get('link');
+                const index = stream.searchParams.get('index');
+                if (hash && index && stream.pathname.includes('/stream/'))
+                    return JSON.stringify([stream.origin, stream.pathname.split('/stream/')[0], hash, index]);
+                return stream.href.replace(/%[0-9a-f]{2}/gi, part => part.toUpperCase());
+            } catch { return ''; }
+        }
+        let infuseNames = new Map();
+        function captureInfuseNames(data) {
+            infuseNames = new Map();
+            if (!data?.url) return;
+            const active = window.Lampa.Activity?.active?.();
+            const selectedKey = infuseStreamKey(data.url);
+            const selection = torrentSelection?.url && infuseStreamKey(torrentSelection.url) === selectedKey ? torrentSelection : null;
+            const card = data.card || data.movie || selection?.card || active?.movie || active?.card;
+            for (const item of [...(Array.isArray(data.playlist) ? data.playlist : []), data]) {
+                if (!item?.url) continue;
+                const key = infuseStreamKey(item.url);
+                const detail = item.card || item.movie || card;
+                if (!(detail?.title || detail?.name || detail?.original_title || detail?.original_name || data.first_title || item.first_title)) continue;
+                const tag = [item.filename, item.path, item.title, item.url].join(' ').match(/S(\d{1,2})[. :_-]*E(\d{1,3})/i);
+                const episode = item.episode || item.episode_number || tag?.[2];
+                const season = item.season ?? item.season_number ?? tag?.[1] ?? (detail?.media_type === 'tv' ? 1 : null);
+                // The selected entry in a playlist can contain more episode detail than the launch object.
+                if (infuseNames.has(key) && item === data) continue;
+                infuseNames.set(key, infuseName(item.url, { ...item, first_title: item.first_title || data.first_title }, item, detail, season, episode));
+            }
+        }
+        window.Lampa.Player?.listener?.follow('infuse_build_url', ({ data }) => captureInfuseNames(data));
+        window.lampyrisInfuseItems = (address, playlist, segments, addresses) => {
+            let items = [];
+            try { items = window.lampyrisPlaybackItems(address, playlist, segments); }
+            catch (error) { console.warn('Infuse playback metadata unavailable', error.name); }
+            return Object.fromEntries(addresses.map(url => {
+                const key = infuseStreamKey(url);
+                const item = items.find(entry => infuseStreamKey(entry.url) === key);
+                return [url, { ...item, filename: infuseNames.get(key) || item?.filename || '',
+                    credentials: item?.credentials || window.lampyrisStreamCredentials(url) }];
+            }));
         };
         function configurePlayers() {
             // Lampa's tvos key already sends lampa://video with the resolved stream URL.

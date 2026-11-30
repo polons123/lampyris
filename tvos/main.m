@@ -71,6 +71,8 @@ static NSString *Tr(NSString *ru, NSString *en) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshLampac:)
+        name:UIApplicationWillEnterForegroundNotification object:nil];
     self.view.backgroundColor = UIColor.blackColor;
     NSString *path = [NSBundle.mainBundle pathForResource:@"Remote" ofType:@"js"];
     self.remoteScript = path ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL] : nil;
@@ -385,16 +387,17 @@ static NSString *Tr(NSString *ru, NSString *en) {
         return;
     }
     [arguments addObject:addresses];
-    NSData *argument = [NSJSONSerialization dataWithJSONObject:arguments options:0 error:nil];
-    NSString *json = [[NSString alloc] initWithData:argument encoding:NSUTF8StringEncoding];
-    NSString *script = infuse ? [NSString stringWithFormat:@"window.lampyrisInfuseItems?.(...%@)", json]
-        : [NSString stringWithFormat:@"window.lampyrisPlaybackItems?.(...%@)", json];
-    [self.web evaluateJavaScript:script completionHandler:^(id credentials, NSError *error) {
+    NSString *script = infuse ? @"return JSON.stringify(window.lampyrisInfuseItems?.(...args))"
+        : @"return JSON.stringify(await window.lampyrisMPVItems?.(...args))";
+    Class<LampyrisContentWorld> world = NSClassFromString(@"WKContentWorld");
+    [self.web callAsyncJavaScript:script arguments:@{@"args":arguments} inFrame:nil inContentWorld:[world pageWorld] completionHandler:^(id credentials, NSError *error) {
         self.choosingPlayer = NO;
         if (self.presentedViewController || ![Origin(self.server) isEqual:Origin(self.web.URL)]) return;
         if (!error && credentials) [self captureBackup:NO];
+        NSData *payload = [credentials isKindOfClass:NSString.class] ? [credentials dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        id decoded = payload ? [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil] : nil;
         if (infuse) {
-            NSDictionary *metadata = [credentials isKindOfClass:NSDictionary.class] ? credentials : @{};
+            NSDictionary *metadata = [decoded isKindOfClass:NSDictionary.class] ? decoded : @{};
             NSMutableDictionary *receipts = [NSMutableDictionary dictionary];
             NSURL *launch = PrepareInfuse(url, session, metadata, receipts, nil);
             if (!launch) return;
@@ -405,12 +408,12 @@ static NSString *Tr(NSString *ru, NSString *en) {
             }
             self.infuseItems = items;
             [NSUserDefaults.standardUserDefaults setObject:@{@"id":session, @"items":receipts} forKey:@"infuse.launch"];
-            NSLog(@"Lampyris Infuse launch (%lu streams)", (unsigned long)addresses.count);
+            NSLog(@"Lampyris Infuse launch (%lu streams), filename=%@", (unsigned long)addresses.count, QueryValue(launch, @"filename"));
             [self launchInfuseStream:launch];
         } else {
             NSMutableArray *items = [NSMutableArray array];
-            if ([credentials isKindOfClass:NSArray.class]) {
-                for (id entry in credentials) {
+            if ([decoded isKindOfClass:NSArray.class]) {
+                for (id entry in decoded) {
                     if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"url"] isKindOfClass:NSString.class]) continue;
                     NSURL *source = HTTPURL(entry[@"url"]);
                     if (!source) continue;
@@ -423,7 +426,10 @@ static NSString *Tr(NSString *ru, NSString *en) {
                         @"resumeUpdated": entry[@"resumeUpdated"] ?: @0, @"resume": entry[@"resume"] ?: @0, @"title": entry[@"title"] ?: @"", @"skip": entry[@"skip"] ?: @[]}];
                 }
             }
-            if (!items.count) [items addObject:@{@"url": video}];
+            if (!items.count) {
+                NSLog(@"Lampyris mpv: missing playlist metadata (WebKit error %ld)", (long)error.code);
+                [items addObject:@{@"url": video}];
+            }
             MPVPlayer *player = [[MPVPlayer alloc] initWithItems:items];
             player.webRequest = ^(BOOL stats, NSString *key, void (^done)(NSString *)) {
                 Class<LampyrisContentWorld> world = NSClassFromString(@"WKContentWorld");
@@ -451,6 +457,10 @@ static NSString *Tr(NSString *ru, NSString *en) {
         if (!opened) [self showMessage:Tr(@"Не удалось открыть Infuse. Проверьте, что он установлен.",
                                            @"Could not open Infuse. Check that it is installed.")];
     }];
+}
+
+- (void)refreshLampac:(NSNotification *)notification {
+    [self.web evaluateJavaScript:@"window.lampyrisRefreshLibrary?.()" completionHandler:nil];
 }
 
 - (BOOL)handleCallback:(NSURL *)url {
@@ -481,8 +491,8 @@ static NSString *Tr(NSString *ru, NSString *en) {
     if (key && [scanner scanDouble:&time] && scanner.isAtEnd && isfinite(time) && time >= 0) {
         WritePlaybackProgress(defaults, key, time);
         NSDictionary *item = self.infuseItems[digest];
-        if (item[@"token"] && [item[@"duration"] doubleValue] > 0 && [Origin(self.server) isEqual:Origin(self.web.URL)]) {
-            NSData *payload = [NSJSONSerialization dataWithJSONObject:@[item[@"token"], @(time), item[@"duration"]] options:0 error:nil];
+        if (item[@"token"] && [Origin(self.server) isEqual:Origin(self.web.URL)]) {
+            NSData *payload = [NSJSONSerialization dataWithJSONObject:@[item[@"token"], @(time), item[@"duration"] ?: @0] options:0 error:nil];
             NSString *args = [[NSString alloc] initWithData:payload encoding:NSUTF8StringEncoding];
             [self.web evaluateJavaScript:[NSString stringWithFormat:@"window.lampyrisSaveProgress?.(...%@)", args] completionHandler:nil];
         }
